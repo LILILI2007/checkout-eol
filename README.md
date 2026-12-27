@@ -1,0 +1,80 @@
+# Checkout EOL
+
+Predict which scripts will contain CRLF after a Windows-style Git checkout,
+even when every script in the commit uses LF. Run before sending a working
+tree to Docker or copying scripts to a Unix host. A carriage return on a
+shebang line can prevent startup. See the
+[FreeSWITCH entrypoint report](https://github.com/signalwire/freeswitch/issues/2960).
+
+## Run
+
+Download and extract the source ZIP from Releases. Copy `checkout_eol.py`
+anywhere. Use Python 3.9+ and a recent Git on PATH with `--attr-source` and
+`cat-file -Z` support. Tested on Windows with Git 2.54 and Python 3.9,
+3.11, 3.12 and 3.14. No Python dependencies or hooks to install.
+
+```sh
+python checkout_eol.py -C path/to/repo
+python checkout_eol.py -C path/to/bare.git --json HEAD
+python checkout_eol.py -C path/to/repo --max-bytes 4194304 HEAD~1
+```
+
+Use a trusted, complete local repository. The default revision is HEAD.
+No checkout is needed. The command reads the specified tree, including its
+nested .gitattributes files. It does not change the source index, working
+tree or Git configuration.
+
+For example, with an extensionless LF script called `entrypoint` and no
+attributes, output can look like this
+
+```text
+checkout-crlf 'entrypoint'
+Scripts: 1 Skipped large: 0 Findings: 1
+```
+
+If the script should keep LF, add an explicit rule to the repository's
+`.gitattributes` and commit it. Adapt the paths to your project.
+
+```gitattributes
+/entrypoint text eol=lf
+*.sh text eol=lf
+```
+
+For CRLF already in the commit, review the script and its attributes,
+then use `git add --renormalize -- entrypoint` on the intended file
+and inspect the staged diff before committing. Rerun against the new
+commit. An existing checkout may still have stale bytes.
+
+## Read the report
+
+* `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the
+  original and checkout both contain CRLF. Either finding can include a
+  mix of LF and CRLF. JSON includes `first_line` for these findings,
+  true when the first line ends in CRLF.
+* `custom-transform` means a filter or working-tree encoding was declared.
+  Inspect these manually. The tool does not run custom filter drivers.
+* Exit 0 means no findings in scope, 1 means review findings, 2 means
+  usage, Git or input error. Git diagnostics can include local paths.
+  JSON contains the tree ID, script count, skipped large file count
+  and a sorted list of findings with relative paths and rule names.
+
+## Model and limits
+
+The scanner builds an empty temporary repository referencing local Git
+objects. It uses [Git's own conversion](https://git-scm.com/docs/git-cat-file)
+with `core.autocrlf=true`, `core.ignoreCase=true` and committed
+[attributes](https://git-scm.com/docs/gitattributes). This lets it compare
+identical blobs under different path rules. Local attribute overrides,
+uncommitted edits, user settings and system filters are outside this
+model. Use `git ls-files --eol` to inspect your current index and checkout.
+
+Only regular files starting with `#!` or ending in .sh, .bash, .zsh or
+.ksh are candidates. Executable mode is not required. Some scripts may
+intentionally use CRLF. NUL-containing blobs, symlinks and submodule
+contents are ignored. Use UTF-8 paths. Files over 1 MiB are skipped by
+default and counted before script detection. Raise `--max-bytes` if needed.
+The scan reads all regular blobs within that limit in batches. It does
+not execute scripts, build containers or check interpreter availability.
+
+Run `python -m unittest -v` in the extracted source directory for the
+tests, including a comparison against a real local Git checkout. MIT license.

@@ -1,0 +1,119 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import checkout_eol as ce
+
+
+SCRIPT = b"#!/bin/sh\necho test\n"
+
+
+class Checkout(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "sample 仓库"
+        self.repo.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1")
+        self.git("init", "--template=", "-b", "main")
+        self.git("config", "core.autocrlf", "false")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, capture_output=True, check=True,
+                              env=self.env).stdout
+
+    def commit(self, files):
+        for name, data in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "commit", "-m", "snapshot")
+
+    def audit(self, rev="HEAD", size=1048576):
+        return ce.audit(self.repo, rev, size)
+
+    def test_checkout_agreement(self):
+        files = dict.fromkeys(["entrypoint", "start.sh", "upper.SH", "目录/name with spaces",
+                               "sub/run.sh", " noext", "sub/keep"], SCRIPT)
+        self.commit({**files, ".gitattributes": b'*.sh text eol=lf\n" noext" text eol=lf\n',
+                     "sub/.gitattributes": b"*.sh text eol=crlf\nkeep -text\n"})
+        actual = self.repo.parent / "checkout"
+        self.git("clone", "--no-checkout", "--no-local", ".", str(actual))
+        self.git("-C", str(actual), "-c", "core.autocrlf=true", "-c", "core.ignoreCase=true",
+                 "checkout", "-f", "HEAD")
+        expected = sorted(p for p in files if b"\r\n" in (actual / p).read_bytes())
+        self.assertIn("sub/run.sh", expected)
+        self.assertNotIn("upper.SH", expected)
+        self.assertNotIn(" noext", expected)
+        report = self.audit()
+        self.assertEqual(report["scripts"], len(files))
+        self.assertEqual([r["path"] for r in report["findings"]], expected)
+
+    def test_committed(self):
+        self.commit({"run": b"#!/bin/sh\nexit 0\r\n"})
+        self.assertEqual(self.audit()["findings"], [
+            dict(path="run", rule="committed-crlf", first_line=False)])
+
+    def test_bare(self):
+        self.commit({"run": SCRIPT})
+        dest = self.repo.parent / "bare.git"
+        self.git("clone", "--bare", ".", str(dest))
+        self.assertEqual(ce.audit(dest, "HEAD", 100), self.audit())
+
+    def test_revision(self):
+        self.commit({"run": SCRIPT})
+        self.commit({".gitattributes": b"run text eol=lf\n"})
+        self.assertTrue(self.audit("HEAD~1")["findings"][0]["first_line"])
+        self.assertEqual(self.audit()["findings"], [])
+
+    def test_local_overrides_ignored(self):
+        self.commit({"run": SCRIPT})
+        override = self.repo / ".git/info/attributes"
+        override.parent.mkdir(exist_ok=True)
+        override.write_bytes(b"* -text\n")
+        (self.repo / ".gitattributes").write_bytes(b"* -text\n")
+        self.git("add", ".gitattributes")
+        before = (self.repo / ".git/index").read_bytes()
+        self.assertEqual(self.audit()["findings"][0]["rule"], "checkout-crlf")
+        self.assertEqual(before, (self.repo / ".git/index").read_bytes())
+
+    def test_custom(self):
+        self.commit({"bin": SCRIPT, "run.sh": SCRIPT, ".gitattributes":
+                     b"bin filter=demo\nrun.sh working-tree-encoding=UTF-8\n"})
+        self.git("config", "filter.demo.smudge", "exit 1")
+        self.git("config", "filter.demo.required", "true")
+        self.assertEqual([r["rule"] for r in self.audit()["findings"]], ["custom-transform"] * 2)
+
+    def test_non_scripts(self):
+        self.commit({"readme": b"text\n", "binary.sh": b"hello\0\n", "no-final": b"#!/bin/sh"})
+        result = self.audit()
+        self.assertEqual(result["scripts"], 1)
+        self.assertFalse(result["findings"])
+
+    def test_large(self):
+        self.commit({"run": SCRIPT, "x.sh": b"pwd\n"})
+        result = self.audit(size=4)
+        self.assertEqual((result["skipped_large"], result["scripts"]), (1, 1))
+
+    def test_batch(self):
+        self.assertEqual([len(g) for g in ce.batches([(b"", b"", 1)] * 513)], [512, 1])
+
+    def test_cli(self):
+        self.commit({"a.sh": SCRIPT})
+        for args, status in [(["--json"], 1), (["badrev"], 2), (["--max-bytes", "1"], 0)]:
+            p = subprocess.run([sys.executable, "-I", ce.__file__, "-C", self.repo, *args],
+                               capture_output=True, env=self.env)
+            self.assertEqual(p.returncode, status, p.stderr)
+            if status == 1:
+                self.assertEqual(json.loads(p.stdout)["findings"][0]["path"], "a.sh")
+
+
+if __name__ == "__main__":
+    unittest.main()
