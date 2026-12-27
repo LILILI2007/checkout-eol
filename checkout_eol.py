@@ -1,5 +1,6 @@
 """Predict CRLF in scripts after Git checkout with core.autocrlf=true."""
 import argparse
+from codecs import BOM_UTF8
 import json
 import os
 from pathlib import Path
@@ -31,7 +32,7 @@ def batches(entries):
         yield group
 
 
-def candidates(run, group):
+def candidates(run, group, check_bom):
     raw = run("cat-file", "--batch", "-Z", data=b"".join(oid + b"\0" for oid, _, _ in group))
     pos = 0
     scripts = []
@@ -44,7 +45,8 @@ def candidates(run, group):
         pos += size + 1
         if b"\0" in body:
             continue
-        if body.startswith(b"#!") or path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh")):
+        shebang = body.startswith(b"#!") or (check_bom and body.startswith(BOM_UTF8 + b"#!"))
+        if shebang or path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh")):
             scripts.append((oid, path, body))
     if pos != len(raw):
         raise ValueError("Unexpected Git batch length")
@@ -116,25 +118,26 @@ def current_state(root, name, limit):
             current = current / part
             info = current.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-                return "link"
+                return "link", None
         if not stat.S_ISREG(info.st_mode):
-            return "not-regular"
+            return "not-regular", None
         if info.st_size > limit:
-            return "large"
+            return "large", None
         with current.open("rb") as stream:
             data = stream.read(limit + 1)
     except (FileNotFoundError, NotADirectoryError):
-        return "missing"
+        return "missing", None
     if len(data) > limit:
-        return "large"
+        return "large", None
     if b"\0" in data:
-        return "binary"
+        return "binary", None
+    bom = data.startswith(BOM_UTF8)
     if b"\r\n" in data:
-        return "mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"
-    return "no-crlf"
+        return ("mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"), bom
+    return "no-crlf", bom
 
 
-def audit(repo, rev, max_bytes, worktree=False):
+def audit(repo, rev, max_bytes, worktree=False, check_bom=False):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
@@ -177,15 +180,21 @@ def audit(repo, rev, max_bytes, worktree=False):
                 yield oid, path, int(size)
 
         for group in batches(entries()):
-            scripts = candidates(run, group)
+            scripts = candidates(run, group, check_bom)
             report["scripts"] += len(scripts)
             if scripts:
                 results = list(inspect_scripts(run, scripts))
-                if worktree:
+                if worktree or check_bom:
                     indexed = {row["path"]: row for row in results}
-                    for _, raw, _ in scripts:
+                    for _, raw, body in scripts:
                         name = raw.decode()
-                        state = current_state(root, name, max_bytes)
+                        state, bom = current_state(root, name, max_bytes) if worktree else (None, None)
+                        if check_bom and (bom or body.startswith(BOM_UTF8)):
+                            results.append(dict(path=name, rule="utf8-bom",
+                                                snapshot_bom=body.startswith(BOM_UTF8),
+                                                worktree_bom=bom))
+                        if not worktree:
+                            continue
                         if name in indexed:
                             indexed[name]["worktree"] = state
                         elif state != "no-crlf":
@@ -204,6 +213,7 @@ def main():
     parser.add_argument("--worktree", action="store_true",
                         help="also inspect current copies of staged scripts (implies --index)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--check-bom", action="store_true", help="also flag leading UTF-8 byte order marks")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
     if args.worktree:
@@ -214,7 +224,7 @@ def main():
         parser.error("--max-bytes must be positive")
     try:
         result = audit(args.repo, None if args.index else args.rev or "HEAD",
-                       args.max_bytes, args.worktree)
+                       args.max_bytes, args.worktree, args.check_bom)
     except (OSError, ValueError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -222,6 +232,10 @@ def main():
         print(json.dumps(result, indent=2))
     else:
         for item in result["findings"]:
+            if item["rule"] == "utf8-bom":
+                print("utf8-bom", ascii(item["path"]), "snapshot:", item["snapshot_bom"],
+                      "worktree:", item["worktree_bom"])
+                continue
             detail = ["worktree=" + item["worktree"]] if args.worktree else []
             print(item["rule"], ascii(item["path"]), *detail)
         print("Scripts:", result["scripts"], "Skipped large:", result["skipped_large"],

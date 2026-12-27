@@ -75,7 +75,7 @@ checkout of the staged tree.
 python checkout_eol.py -C path/to/repo --worktree --json
 ```
 
-This implies `--index`. Each finding includes `worktree`, the observed
+This implies `--index`. Each line-ending finding includes `worktree`, the observed
 state of that script on disk. For example, `checkout-crlf` with
 `no-crlf` means the current file lacks CRLF but a fresh checkout would
 introduce it. A `worktree-crlf` finding means only the current file
@@ -90,6 +90,23 @@ Only staged candidates are inspected. This does not discover untracked
 scripts, compare other edits or evaluate .dockerignore. Use a stable
 trusted worktree. To see Git's own index and working file classifications,
 run `git ls-files --eol`.
+
+## Check for a UTF-8 byte order mark
+
+Even a script with LF endings can fail if a byte order mark precedes
+the shebang. See [ShellCheck SC1082](https://www.shellcheck.net/wiki/SC1082).
+
+```sh
+python checkout_eol.py --check-bom HEAD
+python checkout_eol.py --check-bom --worktree --json
+```
+
+This option also recognizes extensionless scripts starting with a UTF-8
+BOM followed by `#!`. A separate `utf8-bom` finding can appear alongside
+a CRLF finding. In JSON, `snapshot_bom` describes the commit or staged
+blob. `worktree_bom` describes the current file and is null if unchecked
+or unavailable. Save affected shell scripts as UTF-8 without BOM, stage
+the changes and rerun the check.
 
 ## Read the report
 
@@ -114,7 +131,7 @@ identical blobs under different path rules. Local attribute overrides,
 uncommitted edits, user settings and system filters are outside this
 model. Use `git ls-files --eol` to inspect your current index and checkout.
 
-Only regular files starting with `#!` or ending in .sh, .bash, .zsh or
+By default, only regular files starting with `#!` or ending in .sh, .bash, .zsh or
 .ksh are candidates. Executable mode is not required. Some scripts may
 intentionally use CRLF. NUL-containing blobs, symlinks and submodule
 contents are ignored. Use UTF-8 paths. Files over 1 MiB are skipped by

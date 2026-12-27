@@ -139,7 +139,31 @@ class Checkout(unittest.TestCase):
                            capture_output=True, check=True)
         else:
             link.symlink_to(target, target_is_directory=True)
-        self.assertEqual(ce.current_state(self.repo, "folder/run", 100), "link")
+        self.assertEqual(ce.current_state(self.repo, "folder/run", 100), ("link", None))
+
+    def test_bom_shebang(self):
+        self.commit({"boot": ce.BOM_UTF8 + SCRIPT, ".gitattributes": b"* text eol=lf\n"})
+        self.assertEqual(self.audit()["scripts"], 0)
+        report = ce.audit(self.repo, "HEAD", 100, check_bom=True)
+        self.assertEqual(report["findings"], [
+            dict(path="boot", rule="utf8-bom", snapshot_bom=True, worktree_bom=None)])
+
+    def test_bom_changes(self):
+        self.commit({"a.sh": ce.BOM_UTF8 + b"echo\n", "b": SCRIPT, ".gitattributes": b"* -text\n"})
+        (self.repo / "a.sh").write_bytes(b"echo\n")
+        (self.repo / "b").write_bytes(ce.BOM_UTF8 + SCRIPT)
+        rows = ce.audit(self.repo, None, 100, True, True)["findings"]
+        self.assertEqual([(r["snapshot_bom"], r["worktree_bom"]) for r in rows],
+                         [(True, False), (False, True)])
+
+    def test_both_reasons(self):
+        self.commit({"x.sh": ce.BOM_UTF8 + SCRIPT, "notes": ce.BOM_UTF8 + b"data"})
+        p = subprocess.run([sys.executable, "-I", ce.__file__, "-C", self.repo,
+                            "--worktree", "--check-bom"], capture_output=True, env=self.env)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn(b"checkout-crlf", p.stdout)
+        self.assertIn(b"utf8-bom", p.stdout)
+        self.assertNotIn(b"notes", p.stdout)
 
     def test_committed(self):
         self.commit({"run": b"#!/bin/sh\nexit 0\r\n"})
