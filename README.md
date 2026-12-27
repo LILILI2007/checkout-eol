@@ -45,6 +45,26 @@ then use `git add --renormalize -- entrypoint` on the intended file
 and inspect the staged diff before committing. Rerun against the new
 commit. An existing checkout may still have stale bytes.
 
+## Check staged changes before committing
+
+```sh
+git add .gitattributes entrypoint
+python checkout_eol.py --index --json
+```
+
+Use `-C path/to/repo` if running elsewhere. This checks the entire staged
+tree, including staged attribute rules, even before the first commit.
+Unstaged edits and untracked scripts are ignored. Do not pass a revision
+with `--index`. In JSON, `tree` identifies the snapshot created in the
+temporary repository. It may not exist in the source object database.
+
+Use a stable working tree with an existing, fully merged index. The tool
+copies the worktree's default index and any split-index base before running
+[git write-tree](https://git-scm.com/docs/git-write-tree) in temporary
+storage. It ignores environment overrides including `GIT_INDEX_FILE`.
+Do not rely on this mode for hooks using an alternate index. A linked
+worktree has its own index. Select the intended worktree with `-C`.
+
 ## Read the report
 
 * `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the

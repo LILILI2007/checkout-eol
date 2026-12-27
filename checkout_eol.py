@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -89,15 +90,28 @@ def inspect_scripts(run, scripts):
         yield from finding(path, body, checkout)
 
 
+def staged_tree(repo, env, tmp):
+    if git(repo, env, "rev-parse", "--is-inside-work-tree").strip() != b"true":
+        raise ValueError("--index requires a working tree")
+    target = Path(tmp) / ".git"
+    index = git(repo, env, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    shutil.copyfile(index.rstrip(b"\r\n").decode(), target / "index")
+    shared = git(repo, env, "rev-parse", "--path-format=absolute", "--shared-index-path")
+    if shared.strip():
+        path = Path(shared.rstrip(b"\r\n").decode())
+        if not path.name.startswith("sharedindex."):
+            raise ValueError("Unexpected shared index path")
+        shutil.copyfile(path, target / path.name)
+    return git(tmp, env, "write-tree").strip().decode()
+
+
 def audit(repo, rev, max_bytes):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
                GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    tree = git(repo, env, "rev-parse", "--verify", "--end-of-options", rev + "^{tree}").strip().decode()
     fmt = git(repo, env, "rev-parse", "--show-object-format").strip().decode()
     objects = git(repo, env, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-    report = dict(tree=tree, scripts=0, skipped_large=0, findings=[])
     with tempfile.TemporaryDirectory() as tmp:
         git(tmp, env, "init", "-q", "--template=", "--object-format=" + fmt, "-b", "main")
         alternates = Path(tmp) / ".git/objects/info/alternates"
@@ -105,6 +119,12 @@ def audit(repo, rev, max_bytes):
         if b"\n" in objects or b"\r" in objects:
             raise ValueError("Unsupported object directory")
         alternates.write_bytes(objects + b"\n")
+        if rev is None:
+            tree = staged_tree(repo, env, tmp)
+        else:
+            tree = git(repo, env, "rev-parse", "--verify", "--end-of-options",
+                       rev + "^{tree}").strip().decode()
+        report = dict(tree=tree, scripts=0, skipped_large=0, findings=[])
 
         def run(*args, data=None):
             return git(tmp, env, "-c", "core.autocrlf=true", "-c", "core.ignoreCase=true",
@@ -136,14 +156,17 @@ def audit(repo, rev, max_bytes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-C", default=".", dest="repo")
-    parser.add_argument("rev", nargs="?", default="HEAD")
+    parser.add_argument("rev", nargs="?")
+    parser.add_argument("--index", action="store_true", help="inspect the staged snapshot")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
+    if args.index and args.rev is not None:
+        parser.error("choose --index or a revision")
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
     try:
-        result = audit(args.repo, args.rev, args.max_bytes)
+        result = audit(args.repo, None if args.index else args.rev or "HEAD", args.max_bytes)
     except (OSError, ValueError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2

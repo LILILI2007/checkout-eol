@@ -56,6 +56,54 @@ class Checkout(unittest.TestCase):
         self.assertEqual(report["scripts"], len(files))
         self.assertEqual([r["path"] for r in report["findings"]], expected)
 
+    def test_before_first_commit(self):
+        (self.repo / "run").write_bytes(SCRIPT)
+        self.git("add", "run")
+        self.assertEqual(self.audit(None)["findings"][0]["path"], "run")
+
+    def test_partially_staged(self):
+        self.commit({"run": SCRIPT})
+        attributes = self.repo / ".gitattributes"
+        attributes.write_bytes(b"* text eol=lf\n")
+        self.git("add", ".gitattributes")
+        attributes.write_bytes(b"* text eol=crlf\n")
+        index = self.repo / ".git/index"
+        before = index.read_bytes()
+        objects = self.repo / ".git/objects"
+        old = set(objects.rglob("*"))
+        report = self.audit(None)
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(set(objects.rglob("*")), old)
+        self.assertEqual(report["tree"], self.git("write-tree").strip().decode())
+        self.assertTrue(self.audit()["findings"])
+
+    def test_split(self):
+        self.commit({"run": SCRIPT})
+        self.git("update-index", "--split-index")
+        (self.repo / "second").write_bytes(SCRIPT)
+        self.git("add", "second")
+        report = self.audit(None)
+        self.assertEqual(report["tree"], self.git("write-tree").strip().decode())
+        self.assertEqual(report["scripts"], 2)
+
+    def test_worktree(self):
+        self.commit({"run": SCRIPT})
+        linked = self.repo.parent / "linked"
+        self.git("worktree", "add", "--detach", str(linked))
+        self.git("-C", str(linked), "rm", "run")
+        self.assertEqual(ce.audit(linked, None, 100)["scripts"], 0)
+        self.assertEqual(self.audit(None)["scripts"], 1)
+
+    def test_unmerged(self):
+        self.commit({"run": SCRIPT})
+        oid = self.git("rev-parse", "HEAD:run").strip()
+        self.git("rm", "--cached", "run")
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.repo,
+                       env=self.env, input=b"100644 " + oid + b" 2\trun\n", check=True)
+        with self.assertRaises(ValueError):
+            self.audit(None)
+
     def test_committed(self):
         self.commit({"run": b"#!/bin/sh\nexit 0\r\n"})
         self.assertEqual(self.audit()["findings"], [
@@ -107,7 +155,8 @@ class Checkout(unittest.TestCase):
 
     def test_cli(self):
         self.commit({"a.sh": SCRIPT})
-        for args, status in [(["--json"], 1), (["badrev"], 2), (["--max-bytes", "1"], 0)]:
+        for args, status in [(["--json"], 1), (["badrev"], 2), (["--max-bytes", "1"], 0),
+                             (["--index", "--json"], 1), (["--index", "HEAD"], 2)]:
             p = subprocess.run([sys.executable, "-I", ce.__file__, "-C", self.repo, *args],
                                capture_output=True, env=self.env)
             self.assertEqual(p.returncode, status, p.stderr)
