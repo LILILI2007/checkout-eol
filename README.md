@@ -108,6 +108,29 @@ blob. `worktree_bom` describes the current file and is null if unchecked
 or unavailable. Save affected shell scripts as UTF-8 without BOM, stage
 the changes and rerun the check.
 
+## Check executable permissions for named entry points
+
+A [container startup failure](https://github.com/LujiaJin/FlashVSR-Pro/issues/6)
+can also come from missing execute permissions. To check the Git modes
+of files you intend to run directly, use exact, case-sensitive paths
+from the repository root with forward slashes.
+
+```sh
+python checkout_eol.py --require-exec docker/entrypoint.sh --require-exec bin/start HEAD
+git update-index --chmod=+x -- docker/entrypoint.sh
+python checkout_eol.py --index --require-exec docker/entrypoint.sh --json
+```
+
+The middle command stages the executable bit for a tracked file.
+Review the staged change before committing. Each required path must be a
+regular file with Git mode 100755. `exec-mode` includes the actual mode
+(including symlinks or submodules). `exec-missing` means no leaf entry
+exists at that path, including when the path is an ordinary directory.
+Mode checks include binary and oversized entries. Script counts and CRLF
+checks keep their usual scope. Even with `--worktree`, mode checks read
+the index. Image build steps, mount options and runtime permissions can
+change the result on a deployed system.
+
 ## Read the report
 
 * `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the

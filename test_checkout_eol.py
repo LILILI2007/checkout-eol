@@ -39,6 +39,34 @@ class Checkout(unittest.TestCase):
     def audit(self, rev="HEAD", size=1048576):
         return ce.audit(self.repo, rev, size)
 
+    def test_required_entrypoint(self):
+        name = "目录/start here"
+        self.git("config", "core.filemode", "false")
+        self.commit({name: SCRIPT, ".gitattributes": b"* text eol=lf\n"})
+        self.git("update-index", "--chmod=+x", name)
+        need = [name, name]
+        self.assertEqual(ce.audit(self.repo, "HEAD", 1, require_exec=need)["findings"],
+                         [dict(path=name, rule="exec-mode", mode="100644")])
+        self.assertFalse(ce.audit(self.repo, None, 1, require_exec=need)["findings"])
+        self.assertFalse(self.audit()["findings"])
+
+    def test_exec_cli(self):
+        self.commit({"entry": SCRIPT})
+        args = [sys.executable, ce.__file__, "-C", str(self.repo), "--worktree",
+                "--require-exec", "entry", "--require-exec", "Entry"]
+        result = subprocess.run(args + ["--json"], capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual([r["rule"] for r in json.loads(result.stdout)["findings"]],
+                         ["exec-missing", "exec-mode", "checkout-crlf"])
+        result = subprocess.run(args, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"100644", result.stdout)
+
+    def test_exec_path(self):
+        for path in ("", "/abs", "C:/run", "a//b", "../run", "./run", "a\\b"):
+            with self.assertRaisesRegex(ValueError, "relative"):
+                ce.audit(self.repo, "HEAD", 10, require_exec=[path])
+
     def test_checkout_agreement(self):
         files = dict.fromkeys(["entrypoint", "start.sh", "upper.SH", "目录/name with spaces",
                                "sub/run.sh", " noext", "sub/keep"], SCRIPT)

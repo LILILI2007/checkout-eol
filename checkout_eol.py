@@ -3,7 +3,7 @@ import argparse
 from codecs import BOM_UTF8
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import stat
 import subprocess
@@ -137,7 +137,13 @@ def current_state(root, name, limit):
     return "no-crlf", bom
 
 
-def audit(repo, rev, max_bytes, worktree=False, check_bom=False):
+def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()):
+    required = {}
+    for name in require_exec:
+        if (PureWindowsPath(name).drive or "\\" in name
+                or any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ValueError("Expected a repository-relative path using forward slashes")
+        required[name.encode()] = name
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
@@ -172,6 +178,11 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False):
                     continue
                 meta, path = row.split(b"\t", 1)
                 mode, _, oid, size = meta.split()
+                if path in required:
+                    name = required.pop(path)
+                    if mode != b"100755":
+                        report["findings"].append(dict(path=name, rule="exec-mode",
+                                                       mode=mode.decode("ascii")))
                 if mode not in (b"100644", b"100755"):
                     continue
                 if int(size) > max_bytes:
@@ -201,6 +212,8 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False):
                             rule = "worktree-crlf" if state in ("mixed", "crlf") else "worktree-unchecked"
                             results.append(dict(path=name, rule=rule, worktree=state))
                 report["findings"].extend(results)
+        for name in required.values():
+            report["findings"].append(dict(path=name, rule="exec-missing", mode=None))
     report["findings"].sort(key=lambda item: item["path"])
     return report
 
@@ -213,6 +226,8 @@ def main():
     parser.add_argument("--worktree", action="store_true",
                         help="also inspect current copies of staged scripts (implies --index)")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--require-exec", action="append", default=[], metavar="PATH",
+                        help="require Git mode 100755 at an exact repository path (repeatable)")
     parser.add_argument("--check-bom", action="store_true", help="also flag leading UTF-8 byte order marks")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
@@ -224,7 +239,7 @@ def main():
         parser.error("--max-bytes must be positive")
     try:
         result = audit(args.repo, None if args.index else args.rev or "HEAD",
-                       args.max_bytes, args.worktree, args.check_bom)
+                       args.max_bytes, args.worktree, args.check_bom, args.require_exec)
     except (OSError, ValueError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -232,6 +247,9 @@ def main():
         print(json.dumps(result, indent=2))
     else:
         for item in result["findings"]:
+            if item["rule"] in ("exec-mode", "exec-missing"):
+                print(item["rule"], ascii(item["path"]), "mode:", item["mode"])
+                continue
             if item["rule"] == "utf8-bom":
                 print("utf8-bom", ascii(item["path"]), "snapshot:", item["snapshot_bom"],
                       "worktree:", item["worktree_bom"])
