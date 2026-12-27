@@ -65,6 +65,32 @@ storage. It ignores environment overrides including `GIT_INDEX_FILE`.
 Do not rely on this mode for hooks using an alternate index. A linked
 worktree has its own index. Select the intended worktree with `-C`.
 
+## Check the directory being sent to Docker
+
+Staging an LF rule does not necessarily rewrite existing scripts. Before
+building from a local directory, compare its current files with a fresh
+checkout of the staged tree.
+
+```sh
+python checkout_eol.py -C path/to/repo --worktree --json
+```
+
+This implies `--index`. Each finding includes `worktree`, the observed
+state of that script on disk. For example, `checkout-crlf` with
+`no-crlf` means the current file lacks CRLF but a fresh checkout would
+introduce it. A `worktree-crlf` finding means only the current file
+contains CRLF (`crlf` or `mixed`). Save local edits before refreshing
+files or changing their line endings.
+
+Missing files, links or Windows reparse points, nonregular paths,
+NUL-containing files and oversized copies are reported as `missing`,
+`link`, `not-regular`, `binary` or `large`. They produce a
+`worktree-unchecked` finding if the prediction had no finding.
+Only staged candidates are inspected. This does not discover untracked
+scripts, compare other edits or evaluate .dockerignore. Use a stable
+trusted worktree. To see Git's own index and working file classifications,
+run `git ls-files --eol`.
+
 ## Read the report
 
 * `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the

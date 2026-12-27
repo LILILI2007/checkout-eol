@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -105,7 +106,35 @@ def staged_tree(repo, env, tmp):
     return git(tmp, env, "write-tree").strip().decode()
 
 
-def audit(repo, rev, max_bytes):
+def current_state(root, name, limit):
+    path = Path(name)
+    if path.anchor or ".." in path.parts or (os.name == "nt" and (":" in name or "\\" in name)):
+        raise ValueError("Unsupported script path")
+    current = root
+    try:
+        for part in path.parts:
+            current = current / part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+                return "link"
+        if not stat.S_ISREG(info.st_mode):
+            return "not-regular"
+        if info.st_size > limit:
+            return "large"
+        with current.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    if len(data) > limit:
+        return "large"
+    if b"\0" in data:
+        return "binary"
+    if b"\r\n" in data:
+        return "mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"
+    return "no-crlf"
+
+
+def audit(repo, rev, max_bytes, worktree=False):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
@@ -125,6 +154,9 @@ def audit(repo, rev, max_bytes):
             tree = git(repo, env, "rev-parse", "--verify", "--end-of-options",
                        rev + "^{tree}").strip().decode()
         report = dict(tree=tree, scripts=0, skipped_large=0, findings=[])
+        if worktree:
+            top = git(repo, env, "rev-parse", "--show-toplevel").rstrip(b"\r\n")
+            root = Path(top.decode()).resolve(strict=True)
 
         def run(*args, data=None):
             return git(tmp, env, "-c", "core.autocrlf=true", "-c", "core.ignoreCase=true",
@@ -148,7 +180,18 @@ def audit(repo, rev, max_bytes):
             scripts = candidates(run, group)
             report["scripts"] += len(scripts)
             if scripts:
-                report["findings"].extend(inspect_scripts(run, scripts))
+                results = list(inspect_scripts(run, scripts))
+                if worktree:
+                    indexed = {row["path"]: row for row in results}
+                    for _, raw, _ in scripts:
+                        name = raw.decode()
+                        state = current_state(root, name, max_bytes)
+                        if name in indexed:
+                            indexed[name]["worktree"] = state
+                        elif state != "no-crlf":
+                            rule = "worktree-crlf" if state in ("mixed", "crlf") else "worktree-unchecked"
+                            results.append(dict(path=name, rule=rule, worktree=state))
+                report["findings"].extend(results)
     report["findings"].sort(key=lambda item: item["path"])
     return report
 
@@ -158,15 +201,20 @@ def main():
     parser.add_argument("-C", default=".", dest="repo")
     parser.add_argument("rev", nargs="?")
     parser.add_argument("--index", action="store_true", help="inspect the staged snapshot")
+    parser.add_argument("--worktree", action="store_true",
+                        help="also inspect current copies of staged scripts (implies --index)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
+    if args.worktree:
+        args.index = True
     if args.index and args.rev is not None:
         parser.error("choose --index or a revision")
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
     try:
-        result = audit(args.repo, None if args.index else args.rev or "HEAD", args.max_bytes)
+        result = audit(args.repo, None if args.index else args.rev or "HEAD",
+                       args.max_bytes, args.worktree)
     except (OSError, ValueError) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
@@ -174,7 +222,8 @@ def main():
         print(json.dumps(result, indent=2))
     else:
         for item in result["findings"]:
-            print(item["rule"], ascii(item["path"]))
+            detail = ["worktree=" + item["worktree"]] if args.worktree else []
+            print(item["rule"], ascii(item["path"]), *detail)
         print("Scripts:", result["scripts"], "Skipped large:", result["skipped_large"],
               "Findings:", len(result["findings"]))
     return int(bool(result["findings"]))

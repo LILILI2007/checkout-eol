@@ -104,6 +104,43 @@ class Checkout(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.audit(None)
 
+    def test_current_after_attribute_change(self):
+        self.commit({"run": SCRIPT, "sub/run.sh": SCRIPT})
+        for path in ("run", "sub/run.sh"):
+            (self.repo / path).write_bytes(SCRIPT.replace(b"\n", b"\r\n"))
+        (self.repo / ".gitattributes").write_bytes(b"* text eol=lf\n")
+        self.git("add", ".gitattributes")
+        self.assertFalse(self.audit(None)["findings"])
+        result = ce.audit(self.repo / "sub", None, 1024, True)
+        self.assertEqual(result["findings"], [dict(path=p, rule="worktree-crlf", worktree="crlf")
+                                               for p in ("run", "sub/run.sh")])
+
+    def test_prediction_and_current(self):
+        self.commit({"run": SCRIPT})
+        for content, state in [(SCRIPT, "no-crlf"), (b"a\r\nb\n", "mixed"), (b"x\0", "binary")]:
+            (self.repo / "run").write_bytes(content)
+            row, = ce.audit(self.repo, None, 1024, True)["findings"]
+            self.assertEqual((row["rule"], row["worktree"]), ("checkout-crlf", state))
+
+    def test_unchecked(self):
+        self.commit({"missing.sh": SCRIPT, "large.sh": SCRIPT, ".gitattributes": b"* -text\n"})
+        (self.repo / "missing.sh").unlink()
+        (self.repo / "large.sh").write_bytes(b"x" * 100)
+        rows = ce.audit(self.repo, None, 50, True)["findings"]
+        self.assertEqual([r["worktree"] for r in rows], ["large", "missing"])
+        self.assertEqual([r["rule"] for r in rows], ["worktree-unchecked"] * 2)
+
+    def test_indirect(self):
+        target = self.repo.parent / "external"
+        target.mkdir()
+        link = self.repo / "folder"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                           capture_output=True, check=True)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        self.assertEqual(ce.current_state(self.repo, "folder/run", 100), "link")
+
     def test_committed(self):
         self.commit({"run": b"#!/bin/sh\nexit 0\r\n"})
         self.assertEqual(self.audit()["findings"], [
@@ -156,7 +193,8 @@ class Checkout(unittest.TestCase):
     def test_cli(self):
         self.commit({"a.sh": SCRIPT})
         for args, status in [(["--json"], 1), (["badrev"], 2), (["--max-bytes", "1"], 0),
-                             (["--index", "--json"], 1), (["--index", "HEAD"], 2)]:
+                             (["--index", "--json"], 1), (["--index", "HEAD"], 2),
+                             (["--worktree", "--json"], 1), (["--worktree", "HEAD"], 2)]:
             p = subprocess.run([sys.executable, "-I", ce.__file__, "-C", self.repo, *args],
                                capture_output=True, env=self.env)
             self.assertEqual(p.returncode, status, p.stderr)
