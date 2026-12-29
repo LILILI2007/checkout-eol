@@ -9,6 +9,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
+import zlib
+
+
+def is_script(path, body, check_bom):
+    return b"\0" not in body and (
+        body.startswith(b"#!") or (check_bom and body.startswith(BOM_UTF8 + b"#!"))
+        or path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh")))
 
 
 def git(repo, env, *args, data=None):
@@ -43,10 +51,7 @@ def candidates(run, group, check_bom):
         pos += len(header)
         body = raw[pos:pos + size]
         pos += size + 1
-        if b"\0" in body:
-            continue
-        shebang = body.startswith(b"#!") or (check_bom and body.startswith(BOM_UTF8 + b"#!"))
-        if shebang or path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh")):
+        if is_script(path, body, check_bom):
             scripts.append((oid, path, body))
     if pos != len(raw):
         raise ValueError("Unexpected Git batch length")
@@ -137,13 +142,67 @@ def current_state(root, name, limit):
     return "no-crlf", bom
 
 
+def path_key(name):
+    if (PureWindowsPath(name).drive or "\\" in name
+            or any(part in ("", ".", "..") for part in name.split("/"))):
+        raise ValueError("Expected a relative path using forward slashes")
+    return name.encode()
+
+
+def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
+    required = {path_key(name): name for name in require_exec}
+    findings = []
+    report = dict(scripts=0, skipped_large=0, skipped_special=0, findings=findings)
+    seen = set()
+    with zipfile.ZipFile(source) as archive:
+        for entry in archive.infolist():
+            name = entry.orig_filename
+            if name != entry.filename or "\0" in name:
+                raise ValueError("Ambiguous ZIP path")
+            if entry.is_dir():
+                name = name[:-1]
+            key = path_key(name)
+            if key in seen:
+                raise ValueError("Duplicate ZIP path")
+            seen.add(key)
+            mode = entry.external_attr >> 16 if entry.create_system == 3 else 0
+            regular = (not entry.is_dir() and not (entry.external_attr & 0x10)
+                       and stat.S_IFMT(mode) in (0, stat.S_IFREG))
+            if key in required:
+                required.pop(key)
+                if not regular or not mode & stat.S_IXUSR:
+                    findings.append(dict(path=name, rule="exec-mode",
+                                         mode=format(mode, "06o") if mode else None))
+            if not regular:
+                if not entry.is_dir():
+                    report["skipped_special"] += 1
+                continue
+            if entry.file_size > max_bytes:
+                report["skipped_large"] += 1
+                continue
+            if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ValueError("Use stored or deflated ZIP entries")
+            with archive.open(entry) as stream:
+                body = stream.read(max_bytes + 1)
+            if len(body) != entry.file_size:
+                raise ValueError("Unexpected ZIP member size")
+            if not is_script(key, body, check_bom):
+                continue
+            report["scripts"] += 1
+            if b"\r\n" in body:
+                findings.append(dict(path=name, rule="zip-crlf",
+                                     first_line=body.partition(b"\n")[0].endswith(b"\r")))
+            if check_bom and body.startswith(BOM_UTF8):
+                findings.append(dict(path=name, rule="utf8-bom", snapshot_bom=True,
+                                     worktree_bom=None))
+    for name in required.values():
+        findings.append(dict(path=name, rule="exec-missing", mode=None))
+    findings.sort(key=lambda item: item["path"])
+    return report
+
+
 def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()):
-    required = {}
-    for name in require_exec:
-        if (PureWindowsPath(name).drive or "\\" in name
-                or any(part in ("", ".", "..") for part in name.split("/"))):
-            raise ValueError("Expected a repository-relative path using forward slashes")
-        required[name.encode()] = name
+    required = {path_key(name): name for name in require_exec}
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_ATTR_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
@@ -220,14 +279,15 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-C", default=".", dest="repo")
+    parser.add_argument("-C", dest="repo")
+    parser.add_argument("--zip", metavar="FILE", help="inspect a release ZIP without Git or extraction")
     parser.add_argument("rev", nargs="?")
     parser.add_argument("--index", action="store_true", help="inspect the staged snapshot")
     parser.add_argument("--worktree", action="store_true",
                         help="also inspect current copies of staged scripts (implies --index)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-exec", action="append", default=[], metavar="PATH",
-                        help="require Git mode 100755 at an exact repository path (repeatable)")
+                        help="require an executable entry at an exact path (repeatable)")
     parser.add_argument("--check-bom", action="store_true", help="also flag leading UTF-8 byte order marks")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
@@ -235,12 +295,18 @@ def main():
         args.index = True
     if args.index and args.rev is not None:
         parser.error("choose --index or a revision")
+    if args.zip is not None and (args.repo is not None or args.index or args.rev is not None):
+        parser.error("--zip cannot be combined with Git options")
     if args.max_bytes <= 0:
         parser.error("--max-bytes must be positive")
     try:
-        result = audit(args.repo, None if args.index else args.rev or "HEAD",
-                       args.max_bytes, args.worktree, args.check_bom, args.require_exec)
-    except (OSError, ValueError) as error:
+        if args.zip is not None:
+            result = audit_zip(args.zip, args.max_bytes, args.check_bom, args.require_exec)
+        else:
+            result = audit(args.repo or ".", None if args.index else args.rev or "HEAD",
+                           args.max_bytes, args.worktree, args.check_bom, args.require_exec)
+    except (OSError, ValueError, OverflowError, RuntimeError, zipfile.BadZipFile,
+            EOFError, zlib.error) as error:
         print(ascii(str(error)), file=sys.stderr)
         return 2
     if args.json:
@@ -255,7 +321,11 @@ def main():
                       "worktree:", item["worktree_bom"])
                 continue
             detail = ["worktree=" + item["worktree"]] if args.worktree else []
+            if item["rule"] == "zip-crlf":
+                detail.append("first_line=" + str(item["first_line"]))
             print(item["rule"], ascii(item["path"]), *detail)
+        if "skipped_special" in result:
+            print("Skipped special:", result["skipped_special"])
         print("Scripts:", result["scripts"], "Skipped large:", result["skipped_large"],
               "Findings:", len(result["findings"]))
     return int(bool(result["findings"]))

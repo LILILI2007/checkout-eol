@@ -9,7 +9,8 @@ shebang line can prevent startup. See the
 ## Run
 
 Download and extract the source ZIP from Releases. Copy `checkout_eol.py`
-anywhere. Use Python 3.9+ and a recent Git on PATH with `--attr-source` and
+anywhere. ZIP checks need only Python 3.9+. Repository checks also
+need a recent Git on PATH with `--attr-source` and
 `cat-file -Z` support. Tested on Windows with Git 2.54 and Python 3.9,
 3.11, 3.12 and 3.14. No Python dependencies or hooks to install.
 
@@ -44,6 +45,36 @@ For CRLF already in the commit, review the script and its attributes,
 then use `git add --renormalize -- entrypoint` on the intended file
 and inspect the staged diff before committing. Rerun against the new
 commit. An existing checkout may still have stale bytes.
+
+## Check startup scripts in a release ZIP
+
+A build can change both line endings and permissions after checkout.
+See [FreeCol #108](https://github.com/FreeCol/freecol/issues/108).
+Run this against the finished archive, including any directory prefix
+in the exact, case-sensitive entry name.
+
+```sh
+python checkout_eol.py --zip release.zip --require-exec app/launch --check-bom --json
+```
+
+* `zip-crlf` identifies a script containing CRLF. If `first_line` is
+  true, a Unix shebang can point to an interpreter ending in a carriage
+  return. Rebuild with LF and check the artifact again.
+* `exec-mode` means the requested entry lacks a recorded Unix owner
+  execute bit or is not regular. A null mode means Unix mode information
+  is unavailable. `exec-missing` means the path is absent. Check whether
+  your packager stores permissions and your extractor honors them.
+* Mode checks cover large files too. Content checks follow the usual
+  script and size rules below. The ZIP is the snapshot for `utf8-bom`.
+  ZIP reports omit the Git tree ID and add `skipped_special` for
+  non-directory special entries such as symbolic links.
+
+Use ordinary, trusted ZIPs with stored or deflated members. The tool
+reads members without extracting them. It rejects duplicate paths,
+backslashes and traversal components. The size limit is per file.
+Total archive size, member count and decompression time are unbounded.
+This does not validate safe extraction or simulate runtime permissions.
+Use ZIP mode separately from Git options.
 
 ## Check staged changes before committing
 

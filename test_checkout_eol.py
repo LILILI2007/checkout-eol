@@ -5,11 +5,82 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import checkout_eol as ce
 
 
 SCRIPT = b"#!/bin/sh\necho test\n"
+
+
+class ReleaseZip(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.archive = Path(tmp.name) / "release.zip"
+
+    def write(self, *entries):
+        with zipfile.ZipFile(self.archive, "w") as out:
+            for name, mode, data in entries:
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3 if mode else 0
+                info.external_attr = mode << 16
+                out.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED)
+
+    def cli(self, code, *args):
+        proc = subprocess.run([sys.executable, "-I", "-S", ce.__file__, "--zip",
+                               self.archive, *args], capture_output=True)
+        self.assertEqual(proc.returncode, code, proc.stderr)
+        return proc.stdout
+
+    def test_launcher(self):
+        self.write(("bin/start", 0o100644, SCRIPT.replace(b"\n", b"\r\n")))
+        args = ["--require-exec", "bin/start"]
+        rows = json.loads(self.cli(1, *args, "--json"))["findings"]
+        self.assertEqual(rows, [dict(rule="exec-mode", mode="100644", path="bin/start"),
+                                dict(rule="zip-crlf", first_line=True, path="bin/start")])
+        self.assertIn(b"first_line=True", self.cli(1, *args))
+        self.write(("bin/start", 0o100755, SCRIPT))
+        self.cli(0, *args)
+
+    def test_no_unix_mode(self):
+        self.write(("run", 0, SCRIPT))
+        result = self.cli(1, "--require-exec", "run", "--require-exec", "other", "--json")
+        self.assertEqual(json.loads(result)["findings"], [
+            dict(rule="exec-missing", path="other", mode=None),
+            dict(rule="exec-mode", path="run", mode=None)])
+
+    def test_special_and_large(self):
+        self.write(("alias.sh", 0o120777, b"foo\r\n"), ("big", 0o100755, SCRIPT),
+                   ("bin.sh", 0o100644, b"\0\r\n"))
+        row = json.loads(self.cli(1, "--require-exec", "alias.sh", "--max-bytes", "10", "--json"))
+        self.assertEqual((row["skipped_special"], row["skipped_large"], row["scripts"]), (1, 1, 0))
+        self.assertEqual(row["findings"][0]["mode"], "120777")
+
+    def test_bom_mixed(self):
+        self.write(("start", 0o100755, ce.BOM_UTF8 + SCRIPT + b"exit\r\n"))
+        self.cli(0)
+        rows = json.loads(self.cli(1, "--check-bom", "--json"))["findings"]
+        self.assertFalse(rows[0]["first_line"])
+        self.assertEqual(rows[1]["rule"], "utf8-bom")
+
+    def test_invalid(self):
+        self.archive.write_bytes(b"bad")
+        self.cli(2)
+        for name in ("../start", "a//start", "/start", "C:/start"):
+            self.write((name, 0o100755, SCRIPT))
+            self.cli(2)
+        # ZipInfo normalizes backslashes on Windows when writing.
+        self.write(("a/start", 0o100755, SCRIPT))
+        self.archive.write_bytes(self.archive.read_bytes().replace(b"a/start", b"a\\start"))
+        self.cli(2)
+        self.write(("bin/", 0o40755, b""), ("bin", 0o100755, SCRIPT))
+        self.cli(2)
+
+    def test_incompatible(self):
+        self.write(("start.sh", 0o100755, SCRIPT))
+        for args in (["HEAD"], ["--index"], ["-C", "."], ["--worktree"]):
+            self.cli(2, *args)
 
 
 class Checkout(unittest.TestCase):
