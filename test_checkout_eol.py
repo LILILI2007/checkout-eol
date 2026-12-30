@@ -33,6 +33,26 @@ class ReleaseZip(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc.stdout
 
+    def test_env(self):
+        self.write(("go", 0o100755, b"#!/usr/bin/env node --private\n"))
+        self.cli(0)
+        data = self.cli(1, "--check-env", "--json")
+        self.assertNotIn(b"private", data)
+        self.assertEqual(json.loads(data)["findings"], [
+            dict(path="go", rule="env-arguments", snapshot_env_args=True, worktree_env_args=None)])
+        self.assertIn(b"env-arguments", self.cli(1, "--check-env"))
+
+    def test_env_spacing(self):
+        for line in [b"#! /bin/env\tbash\t-e", b"#!/usr/bin/env  A=b cmd\r\n",
+                     b"#!/usr/bin/env -i node", b"#!/usr/bin/env python -u\n"]:
+            self.assertTrue(ce.env_args(line))
+
+    def test_env_ignore(self):
+        for line in [b"#!/bin/sh -e", b"#!/usr/bin/env python  \t\r\n", b"#!/bin/environment x y",
+                     b"#!/usr/bin/env -S node -r a", b"#!/bin/env -vS python -u",
+                     b"#!/usr/bin/env --split-string=python -u", b"\n#!/usr/bin/env node -v"]:
+            self.assertFalse(ce.env_args(line))
+
     def test_padding(self):
         self.write(("bin/go", 0o100755, b"  " + SCRIPT))
         self.cli(0)

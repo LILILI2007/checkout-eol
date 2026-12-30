@@ -4,6 +4,7 @@ from codecs import BOM_UTF8
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import stat
 import subprocess
@@ -25,6 +26,15 @@ def wide_encoding(body):
         if body.startswith(mark):
             return encoding
     return None
+
+
+def env_args(body):
+    line = body.partition(b"\n")[0].rstrip(b"\r \t")
+    match = re.fullmatch(rb"#![ \t]*/(?:usr/)?bin/env[ \t]+(.+)", line)
+    if not match:
+        return False
+    args = re.split(rb"[ \t]+", match[1], maxsplit=1)
+    return len(args) == 2 and not args[0].startswith((b"-S", b"-vS", b"--split-string="))
 
 
 def padded(body):
@@ -156,25 +166,25 @@ def current_details(root, name, limit, check_bom):
             current = current / part
             info = current.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-                return "link", None, None
+                return "link", None, None, None
         if not stat.S_ISREG(info.st_mode):
-            return "not-regular", None, None
+            return "not-regular", None, None, None
         if info.st_size > limit:
-            return "large", None, None
+            return "large", None, None, None
         with current.open("rb") as stream:
             data = stream.read(limit + 1)
     except (FileNotFoundError, NotADirectoryError):
-        return "missing", None, None
+        return "missing", None, None, None
     if len(data) > limit:
-        return "large", None, None
+        return "large", None, None, None
     if check_bom and wide_encoding(data):
-        return wide_encoding(data), None, None
+        return wide_encoding(data), None, None, None
     if b"\0" in data:
-        return "binary", None, None
+        return "binary", None, None, None
     bom = data.startswith(BOM_UTF8)
     if b"\r\n" in data:
-        return ("mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"), bom, padded(data)
-    return "no-crlf", bom, padded(data)
+        return ("mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"), bom, padded(data), env_args(data)
+    return "no-crlf", bom, padded(data), env_args(data)
 
 
 def path_key(name):
@@ -184,7 +194,8 @@ def path_key(name):
     return name.encode()
 
 
-def audit_zip(source, max_bytes, check_bom=False, require_exec=(), check_padding=False):
+def audit_zip(source, max_bytes, check_bom=False, require_exec=(), check_padding=False,
+              check_env=False):
     required = {path_key(name): name for name in require_exec}
     findings = []
     report = dict(scripts=0, skipped_large=0, skipped_special=0, findings=findings)
@@ -231,6 +242,9 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=(), check_padding
             if b"\r\n" in body:
                 findings.append(dict(path=name, rule="zip-crlf",
                                      first_line=body.partition(b"\n")[0].endswith(b"\r")))
+            if check_env and env_args(body):
+                findings.append(dict(path=name, rule="env-arguments",
+                                     snapshot_env_args=True, worktree_env_args=None))
             if check_padding and padded(body):
                 findings.append(dict(path=name, rule="shebang-padding",
                                      snapshot_padding=True, worktree_padding=None))
@@ -243,7 +257,8 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=(), check_padding
     return report
 
 
-def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=(), check_padding=False):
+def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=(), check_padding=False,
+              check_env=False):
     required = {path_key(name): name for name in require_exec}
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
@@ -297,12 +312,17 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()
             if scripts:
                 text_scripts = [s for s in scripts if not (check_bom and wide_encoding(s[2]))]
                 results = list(inspect_scripts(run, text_scripts)) if text_scripts else []
-                if worktree or check_bom or check_padding:
+                if worktree or check_bom or check_padding or check_env:
                     indexed = {row["path"]: row for row in results}
                     for _, raw, body in scripts:
                         name = raw.decode()
-                        state, bom, padding = (current_details(root, name, max_bytes, check_bom)
-                                               if worktree else (None, None, None))
+                        state, bom, padding, multi = (
+                            current_details(root, name, max_bytes, check_bom)
+                            if worktree else (None, None, None, None))
+                        if check_env and (multi or env_args(body)):
+                            results.append(dict(path=name, rule="env-arguments",
+                                                snapshot_env_args=env_args(body),
+                                                worktree_env_args=multi))
                         if check_padding and (padding or padded(body)):
                             results.append(dict(path=name, rule="shebang-padding",
                                                 snapshot_padding=padded(body),
@@ -346,6 +366,8 @@ def main():
     parser.add_argument("--check-padding", action="store_true",
                         help="flag whitespace preceding a shebang")
     parser.add_argument("--max-bytes", type=int, default=1048576)
+    parser.add_argument("--check-env", action="store_true",
+                        help="flag multiword env shebangs without a split option")
     args = parser.parse_args()
     if args.worktree:
         args.index = True
@@ -358,11 +380,11 @@ def main():
     try:
         if args.zip is not None:
             result = audit_zip(args.zip, args.max_bytes, args.check_bom, args.require_exec,
-                           args.check_padding)
+                           args.check_padding, args.check_env)
         else:
             result = audit(args.repo or ".", None if args.index else args.rev or "HEAD",
                            args.max_bytes, args.worktree, args.check_bom, args.require_exec,
-                           args.check_padding)
+                           args.check_padding, args.check_env)
     except (OSError, ValueError, OverflowError, RuntimeError, zipfile.BadZipFile,
             EOFError, zlib.error) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -373,6 +395,10 @@ def main():
         for item in result["findings"]:
             if item["rule"] in ("exec-mode", "exec-missing"):
                 print(item["rule"], ascii(item["path"]), "mode:", item["mode"])
+                continue
+            if item["rule"] == "env-arguments":
+                print("env-arguments", ascii(item["path"]), "snapshot:", item["snapshot_env_args"],
+                      "worktree:", item["worktree_env_args"])
                 continue
             if item["rule"] == "shebang-padding":
                 print("shebang-padding", ascii(item["path"]), "snapshot:", item["snapshot_padding"],

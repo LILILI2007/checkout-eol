@@ -199,6 +199,25 @@ or ZIP entry. `worktree_padding` describes the local copy, or is null if
 unavailable or unchecked. Worktree checks only inspect files selected as
 scripts in the index. Check generated, untracked launchers in a release ZIP.
 
+## Check env arguments in the first line
+
+Run `python checkout_eol.py --check-env --json` on a commit or add
+--check-env to the index, worktree or ZIP checks. On systems passing
+the words after the interpreter as one argument, a line like
+`#!/usr/bin/env python3 -u` can ask env to find an executable literally
+named "python3 -u". Where supported, use
+`#!/usr/bin/env -S python3 -u` or move options into a wrapper.
+See the [GNU env manual](https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html).
+
+The env-arguments rule flags multiple space- or tab-separated words
+after /usr/bin/env or /bin/env, except when the first word starts
+with -S, -vS or --split-string=. JSON records snapshot_env_args and
+worktree_env_args without printing arguments. Only first lines starting
+directly with #! are examined. This heuristic assumes a single interpreter
+argument. Unusual option combinations or filenames with spaces may
+need manual review. It does not validate option syntax, kernel behavior
+or availability of env features on the destination.
+
 ## Read the report
 
 * `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the
