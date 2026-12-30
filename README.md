@@ -122,7 +122,7 @@ scripts, compare other edits or evaluate .dockerignore. Use a stable
 trusted worktree. To see Git's own index and working file classifications,
 run `git ls-files --eol`.
 
-## Check for a UTF-8 byte order mark
+## Check script and Husky hook encodings
 
 Even a script with LF endings can fail if a byte order mark precedes
 the shebang. See [ShellCheck SC1082](https://www.shellcheck.net/wiki/SC1082).
@@ -131,6 +131,21 @@ the shebang. See [ShellCheck SC1082](https://www.shellcheck.net/wiki/SC1082).
 python checkout_eol.py --check-bom HEAD
 python checkout_eol.py --check-bom --worktree --json
 ```
+
+If a hook fails with [cannot execute binary file](https://github.com/typicode/husky/issues/1426#issuecomment-2188177328),
+inspect its encoding before adjusting permissions. Windows PowerShell
+redirection can produce UTF-16LE. With `--check-bom`, standard hook names
+such as `.husky/pre-commit` and `.husky/commit-msg` are included even
+without a shebang. This enables the ordinary line-ending checks too.
+
+`wide-bom` flags UTF-16 and UTF-32 signatures in either byte order on
+shell filenames, recognized hooks and files with a matching encoded
+shebang. JSON fields `snapshot_encoding` and `worktree_encoding` identify
+the signatures. Null means none detected or unavailable. Wide snapshots
+skip checkout conversion and line-ending prediction. This checks the
+prefix only. It cannot detect BOM-less UTF-16 reliably. Convert the
+whole file to UTF-8 without BOM, use LF endings and stage the change.
+Removing only the signature leaves the script incorrectly encoded.
 
 This option also recognizes extensionless scripts starting with a UTF-8
 BOM followed by `#!`. A separate `utf8-bom` finding can appear alongside
@@ -187,7 +202,8 @@ model. Use `git ls-files --eol` to inspect your current index and checkout.
 
 By default, only regular files starting with `#!` or ending in .sh, .bash, .zsh or
 .ksh are candidates. Executable mode is not required. Some scripts may
-intentionally use CRLF. NUL-containing blobs, symlinks and submodule
+intentionally use CRLF. Except for wide signatures with `--check-bom`,
+NUL-containing blobs are ignored. Symlinks and submodule
 contents are ignored. Use UTF-8 paths. Files over 1 MiB are skipped by
 default and counted before script detection. Raise `--max-bytes` if needed.
 The scan reads all regular blobs within that limit in batches. It does

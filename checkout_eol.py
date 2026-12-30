@@ -13,10 +13,33 @@ import zipfile
 import zlib
 
 
+WIDE = ((b"\xff\xfe\0\0", "utf-32-le"), (b"\0\0\xfe\xff", "utf-32-be"),
+        (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"))
+HOOKS = set(b"""applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit
+prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge pre-push
+post-rewrite pre-auto-gc post-index-change""".split())
+
+
+def wide_encoding(body):
+    for mark, encoding in WIDE:
+        if body.startswith(mark):
+            return encoding
+    return None
+
+
 def is_script(path, body, check_bom):
+    shell = path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh"))
+    if check_bom:
+        parent, _, name = path.rpartition(b"/")
+        hook = parent.split(b"/")[-1] == b".husky" and name in HOOKS
+        if wide_encoding(body):
+            return (hook or shell
+                    or any(body.startswith(mark + "#!".encode(enc)) for mark, enc in WIDE))
+        if hook and b"\0" not in body:
+            return True
     return b"\0" not in body and (
         body.startswith(b"#!") or (check_bom and body.startswith(BOM_UTF8 + b"#!"))
-        or path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh")))
+        or shell)
 
 
 def git(repo, env, *args, data=None):
@@ -113,7 +136,7 @@ def staged_tree(repo, env, tmp):
     return git(tmp, env, "write-tree").strip().decode()
 
 
-def current_state(root, name, limit):
+def current_state(root, name, limit, check_bom=False):
     path = Path(name)
     if path.anchor or ".." in path.parts or (os.name == "nt" and (":" in name or "\\" in name)):
         raise ValueError("Unsupported script path")
@@ -134,6 +157,8 @@ def current_state(root, name, limit):
         return "missing", None
     if len(data) > limit:
         return "large", None
+    if check_bom and wide_encoding(data):
+        return wide_encoding(data), None
     if b"\0" in data:
         return "binary", None
     bom = data.startswith(BOM_UTF8)
@@ -189,6 +214,10 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
             if not is_script(key, body, check_bom):
                 continue
             report["scripts"] += 1
+            if check_bom and wide_encoding(body):
+                findings.append(dict(path=name, rule="wide-bom", snapshot_encoding=wide_encoding(body),
+                                     worktree_encoding=None))
+                continue
             if b"\r\n" in body:
                 findings.append(dict(path=name, rule="zip-crlf",
                                      first_line=body.partition(b"\n")[0].endswith(b"\r")))
@@ -253,12 +282,19 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()
             scripts = candidates(run, group, check_bom)
             report["scripts"] += len(scripts)
             if scripts:
-                results = list(inspect_scripts(run, scripts))
+                text_scripts = [s for s in scripts if not (check_bom and wide_encoding(s[2]))]
+                results = list(inspect_scripts(run, text_scripts)) if text_scripts else []
                 if worktree or check_bom:
                     indexed = {row["path"]: row for row in results}
                     for _, raw, body in scripts:
                         name = raw.decode()
-                        state, bom = current_state(root, name, max_bytes) if worktree else (None, None)
+                        state, bom = (current_state(root, name, max_bytes, check_bom)
+                                      if worktree else (None, None))
+                        snapshot = wide_encoding(body) if check_bom else None
+                        current = state if state and state.startswith("utf-") else None
+                        if snapshot or current:
+                            results.append(dict(path=name, rule="wide-bom",
+                                                snapshot_encoding=snapshot, worktree_encoding=current))
                         if check_bom and (bom or body.startswith(BOM_UTF8)):
                             results.append(dict(path=name, rule="utf8-bom",
                                                 snapshot_bom=body.startswith(BOM_UTF8),
@@ -267,7 +303,7 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()
                             continue
                         if name in indexed:
                             indexed[name]["worktree"] = state
-                        elif state != "no-crlf":
+                        elif state != "no-crlf" and not current:
                             rule = "worktree-crlf" if state in ("mixed", "crlf") else "worktree-unchecked"
                             results.append(dict(path=name, rule=rule, worktree=state))
                 report["findings"].extend(results)
@@ -288,7 +324,8 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--require-exec", action="append", default=[], metavar="PATH",
                         help="require an executable entry at an exact path (repeatable)")
-    parser.add_argument("--check-bom", action="store_true", help="also flag leading UTF-8 byte order marks")
+    parser.add_argument("--check-bom", action="store_true",
+                        help="check UTF-8/16/32 BOMs and include standard .husky hooks")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
     if args.worktree:
@@ -315,6 +352,10 @@ def main():
         for item in result["findings"]:
             if item["rule"] in ("exec-mode", "exec-missing"):
                 print(item["rule"], ascii(item["path"]), "mode:", item["mode"])
+                continue
+            if item["rule"] == "wide-bom":
+                print("wide-bom", ascii(item["path"]), "snapshot:", item["snapshot_encoding"],
+                      "worktree:", item["worktree_encoding"])
                 continue
             if item["rule"] == "utf8-bom":
                 print("utf8-bom", ascii(item["path"]), "snapshot:", item["snapshot_bom"],

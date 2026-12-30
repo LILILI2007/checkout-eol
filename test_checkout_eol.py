@@ -33,6 +33,18 @@ class ReleaseZip(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc.stdout
 
+    def test_wide_archive(self):
+        for mark, encoding in ce.WIDE:
+            body = mark + SCRIPT.decode().encode(encoding)
+            self.write(("run", 0, body), ("other.bin", 0, mark + b"\0\0"),
+                       ("pkg/.husky/commit-msg", 0, mark + "echo".encode(encoding)))
+            self.cli(0)
+            result = json.loads(self.cli(1, "--check-bom", "--json"))
+            self.assertEqual(result["scripts"], 2)
+            self.assertEqual([row["snapshot_encoding"] for row in result["findings"]],
+                             [encoding, encoding])
+            self.assertIn(b"wide-bom", self.cli(1, "--check-bom"))
+
     def test_launcher(self):
         self.write(("bin/start", 0o100644, SCRIPT.replace(b"\n", b"\r\n")))
         args = ["--require-exec", "bin/start"]
@@ -109,6 +121,20 @@ class Checkout(unittest.TestCase):
 
     def audit(self, rev="HEAD", size=1048576):
         return ce.audit(self.repo, rev, size)
+
+    def test_hook_and_text_batch(self):
+        name = ".husky/pre-commit"
+        body = b"\xff\xfe" + "echo hi".encode("utf-16-le")
+        self.commit({name: body, "a.sh": SCRIPT, ".husky/notes": body,
+                     ".gitattributes": b"* -text\n"})
+        self.assertEqual(self.audit()["scripts"], 1)
+        (self.repo / name).write_bytes(b"echo hi\n")
+        (self.repo / "a.sh").write_bytes(body)
+        report = ce.audit(self.repo, None, 1024, worktree=True, check_bom=True)
+        self.assertEqual(report["scripts"], 2)
+        self.assertEqual(report["findings"], [
+            dict(path=name, rule="wide-bom", snapshot_encoding="utf-16-le", worktree_encoding=None),
+            dict(path="a.sh", rule="wide-bom", snapshot_encoding=None, worktree_encoding="utf-16-le")])
 
     def test_required_entrypoint(self):
         name = "目录/start here"
