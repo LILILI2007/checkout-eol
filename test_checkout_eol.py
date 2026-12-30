@@ -33,6 +33,25 @@ class ReleaseZip(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc.stdout
 
+    def test_padding(self):
+        self.write(("bin/go", 0o100755, b"  " + SCRIPT))
+        self.cli(0)
+        report = json.loads(self.cli(1, "--check-padding", "--json"))
+        self.assertEqual(report["findings"], [dict(path="bin/go", rule="shebang-padding",
+                                                   snapshot_padding=True, worktree_padding=None)])
+
+    def test_padding_and_bom(self):
+        self.write(("a", 0o100755, ce.BOM_UTF8 + b"\n\t" + SCRIPT))
+        text = self.cli(1, "--check-padding", "--check-bom")
+        self.assertIn(b"shebang-padding", text)
+        self.assertIn(b"utf8-bom", text)
+
+    def test_padding_ignores(self):
+        self.write(("a", 0o100755, b" " + SCRIPT + b"\0"),
+                   ("b", 0o100755, b"# comment\n" + SCRIPT),
+                   ("c", 0o100755, SCRIPT))
+        self.cli(0, "--check-padding")
+
     def test_wide_archive(self):
         for mark, encoding in ce.WIDE:
             body = mark + SCRIPT.decode().encode(encoding)
@@ -121,6 +140,21 @@ class Checkout(unittest.TestCase):
 
     def audit(self, rev="HEAD", size=1048576):
         return ce.audit(self.repo, rev, size)
+
+    def test_padding_worktree(self):
+        self.commit({"run": SCRIPT, "other": b"\t" + SCRIPT, ".gitattributes": b"* -text\n"})
+        (self.repo / "run").write_bytes(b"\n" + SCRIPT)
+        (self.repo / "other").write_bytes(SCRIPT)
+        report = ce.audit(self.repo, None, 1024, worktree=True, check_padding=True)
+        self.assertEqual([(r["path"], r["snapshot_padding"], r["worktree_padding"])
+                          for r in report["findings"]], [("other", True, False), ("run", False, True)])
+
+    def test_padding_missing(self):
+        self.commit({"go": b" " + SCRIPT, ".gitattributes": b"* -text\n"})
+        (self.repo / "go").unlink()
+        report = ce.audit(self.repo, None, 1024, worktree=True, check_padding=True)
+        self.assertEqual({r["rule"] for r in report["findings"]},
+                         {"shebang-padding", "worktree-unchecked"})
 
     def test_hook_and_text_batch(self):
         name = ".husky/pre-commit"

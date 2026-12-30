@@ -27,7 +27,13 @@ def wide_encoding(body):
     return None
 
 
-def is_script(path, body, check_bom):
+def padded(body):
+    text = body[len(BOM_UTF8):] if body.startswith(BOM_UTF8) else body
+    stripped = text.lstrip(b" \t\r\n")
+    return len(stripped) < len(text) and stripped.startswith(b"#!")
+
+
+def is_script(path, body, check_bom, check_padding=False):
     shell = path.lower().endswith((b".sh", b".bash", b".zsh", b".ksh"))
     if check_bom:
         parent, _, name = path.rpartition(b"/")
@@ -39,7 +45,7 @@ def is_script(path, body, check_bom):
             return True
     return b"\0" not in body and (
         body.startswith(b"#!") or (check_bom and body.startswith(BOM_UTF8 + b"#!"))
-        or shell)
+        or shell or (check_padding and padded(body)))
 
 
 def git(repo, env, *args, data=None):
@@ -63,7 +69,7 @@ def batches(entries):
         yield group
 
 
-def candidates(run, group, check_bom):
+def candidates(run, group, check_bom, check_padding=False):
     raw = run("cat-file", "--batch", "-Z", data=b"".join(oid + b"\0" for oid, _, _ in group))
     pos = 0
     scripts = []
@@ -74,7 +80,7 @@ def candidates(run, group, check_bom):
         pos += len(header)
         body = raw[pos:pos + size]
         pos += size + 1
-        if is_script(path, body, check_bom):
+        if is_script(path, body, check_bom, check_padding):
             scripts.append((oid, path, body))
     if pos != len(raw):
         raise ValueError("Unexpected Git batch length")
@@ -137,6 +143,10 @@ def staged_tree(repo, env, tmp):
 
 
 def current_state(root, name, limit, check_bom=False):
+    return current_details(root, name, limit, check_bom)[:2]
+
+
+def current_details(root, name, limit, check_bom):
     path = Path(name)
     if path.anchor or ".." in path.parts or (os.name == "nt" and (":" in name or "\\" in name)):
         raise ValueError("Unsupported script path")
@@ -146,25 +156,25 @@ def current_state(root, name, limit, check_bom=False):
             current = current / part
             info = current.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
-                return "link", None
+                return "link", None, None
         if not stat.S_ISREG(info.st_mode):
-            return "not-regular", None
+            return "not-regular", None, None
         if info.st_size > limit:
-            return "large", None
+            return "large", None, None
         with current.open("rb") as stream:
             data = stream.read(limit + 1)
     except (FileNotFoundError, NotADirectoryError):
-        return "missing", None
+        return "missing", None, None
     if len(data) > limit:
-        return "large", None
+        return "large", None, None
     if check_bom and wide_encoding(data):
-        return wide_encoding(data), None
+        return wide_encoding(data), None, None
     if b"\0" in data:
-        return "binary", None
+        return "binary", None, None
     bom = data.startswith(BOM_UTF8)
     if b"\r\n" in data:
-        return ("mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"), bom
-    return "no-crlf", bom
+        return ("mixed" if b"\n" in data.replace(b"\r\n", b"") else "crlf"), bom, padded(data)
+    return "no-crlf", bom, padded(data)
 
 
 def path_key(name):
@@ -174,7 +184,7 @@ def path_key(name):
     return name.encode()
 
 
-def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
+def audit_zip(source, max_bytes, check_bom=False, require_exec=(), check_padding=False):
     required = {path_key(name): name for name in require_exec}
     findings = []
     report = dict(scripts=0, skipped_large=0, skipped_special=0, findings=findings)
@@ -211,7 +221,7 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
                 body = stream.read(max_bytes + 1)
             if len(body) != entry.file_size:
                 raise ValueError("Unexpected ZIP member size")
-            if not is_script(key, body, check_bom):
+            if not is_script(key, body, check_bom, check_padding):
                 continue
             report["scripts"] += 1
             if check_bom and wide_encoding(body):
@@ -221,6 +231,9 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
             if b"\r\n" in body:
                 findings.append(dict(path=name, rule="zip-crlf",
                                      first_line=body.partition(b"\n")[0].endswith(b"\r")))
+            if check_padding and padded(body):
+                findings.append(dict(path=name, rule="shebang-padding",
+                                     snapshot_padding=True, worktree_padding=None))
             if check_bom and body.startswith(BOM_UTF8):
                 findings.append(dict(path=name, rule="utf8-bom", snapshot_bom=True,
                                      worktree_bom=None))
@@ -230,7 +243,7 @@ def audit_zip(source, max_bytes, check_bom=False, require_exec=()):
     return report
 
 
-def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()):
+def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=(), check_padding=False):
     required = {path_key(name): name for name in require_exec}
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
@@ -279,17 +292,21 @@ def audit(repo, rev, max_bytes, worktree=False, check_bom=False, require_exec=()
                 yield oid, path, int(size)
 
         for group in batches(entries()):
-            scripts = candidates(run, group, check_bom)
+            scripts = candidates(run, group, check_bom, check_padding)
             report["scripts"] += len(scripts)
             if scripts:
                 text_scripts = [s for s in scripts if not (check_bom and wide_encoding(s[2]))]
                 results = list(inspect_scripts(run, text_scripts)) if text_scripts else []
-                if worktree or check_bom:
+                if worktree or check_bom or check_padding:
                     indexed = {row["path"]: row for row in results}
                     for _, raw, body in scripts:
                         name = raw.decode()
-                        state, bom = (current_state(root, name, max_bytes, check_bom)
-                                      if worktree else (None, None))
+                        state, bom, padding = (current_details(root, name, max_bytes, check_bom)
+                                               if worktree else (None, None, None))
+                        if check_padding and (padding or padded(body)):
+                            results.append(dict(path=name, rule="shebang-padding",
+                                                snapshot_padding=padded(body),
+                                                worktree_padding=padding))
                         snapshot = wide_encoding(body) if check_bom else None
                         current = state if state and state.startswith("utf-") else None
                         if snapshot or current:
@@ -326,6 +343,8 @@ def main():
                         help="require an executable entry at an exact path (repeatable)")
     parser.add_argument("--check-bom", action="store_true",
                         help="check UTF-8/16/32 BOMs and include standard .husky hooks")
+    parser.add_argument("--check-padding", action="store_true",
+                        help="flag whitespace preceding a shebang")
     parser.add_argument("--max-bytes", type=int, default=1048576)
     args = parser.parse_args()
     if args.worktree:
@@ -338,10 +357,12 @@ def main():
         parser.error("--max-bytes must be positive")
     try:
         if args.zip is not None:
-            result = audit_zip(args.zip, args.max_bytes, args.check_bom, args.require_exec)
+            result = audit_zip(args.zip, args.max_bytes, args.check_bom, args.require_exec,
+                           args.check_padding)
         else:
             result = audit(args.repo or ".", None if args.index else args.rev or "HEAD",
-                           args.max_bytes, args.worktree, args.check_bom, args.require_exec)
+                           args.max_bytes, args.worktree, args.check_bom, args.require_exec,
+                           args.check_padding)
     except (OSError, ValueError, OverflowError, RuntimeError, zipfile.BadZipFile,
             EOFError, zlib.error) as error:
         print(ascii(str(error)), file=sys.stderr)
@@ -352,6 +373,10 @@ def main():
         for item in result["findings"]:
             if item["rule"] in ("exec-mode", "exec-missing"):
                 print(item["rule"], ascii(item["path"]), "mode:", item["mode"])
+                continue
+            if item["rule"] == "shebang-padding":
+                print("shebang-padding", ascii(item["path"]), "snapshot:", item["snapshot_padding"],
+                      "worktree:", item["worktree_padding"])
                 continue
             if item["rule"] == "wide-bom":
                 print("wide-bom", ascii(item["path"]), "snapshot:", item["snapshot_encoding"],

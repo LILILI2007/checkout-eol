@@ -177,6 +177,28 @@ checks keep their usual scope. Even with `--worktree`, mode checks read
 the index. Image build steps, mount options and runtime permissions can
 change the result on a deployed system.
 
+## Detect spaces or blank lines before a shebang
+
+```sh
+python checkout_eol.py -C path/to/repo --worktree --check-padding --json
+python checkout_eol.py --zip release.zip --check-padding --check-bom
+```
+
+Direct launchers can fail when a script starts with spaces before
+`#!`, even if running it via a shell works. See [ShellCheck SC1114](https://www.shellcheck.net/wiki/SC1114)
+and [a desktop launcher report](https://github.com/patrickjaja/claude-desktop-extra/issues/17).
+Move the shebang to byte zero in the script or its template and rebuild.
+
+`--check-padding` includes extensionless text starting with one or more
+spaces, tabs, CR or LF bytes before `#!`, optionally after a UTF-8 BOM.
+A BOM alone requires --check-bom. This does not search past comments
+or require every executable to have a shebang.
+
+For `shebang-padding`, `snapshot_padding` describes the selected Git blob
+or ZIP entry. `worktree_padding` describes the local copy, or is null if
+unavailable or unchecked. Worktree checks only inspect files selected as
+scripts in the index. Check generated, untracked launchers in a release ZIP.
+
 ## Read the report
 
 * `checkout-crlf` means Git introduced CRLF. `committed-crlf` means the
